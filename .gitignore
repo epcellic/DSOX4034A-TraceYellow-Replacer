@@ -1,0 +1,40 @@
+# Python and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build outputs and locally installed dependencies
+.packaging/
+build/
+dist/
+*.egg-info/
+*.spec
+*.exe
+*.dll
+*.pyd
+*.zip
+*.7z
+*.tar.gz
+
+# Generated images, reports, logs and private settings
+颜色替换结果/
+*_错误日志.txt
+环境检查.json
+处理报告.json
+验证结果.json
+源码清单.json
+*.log
+.env
+.env.*
+!.env.example
+
+# Editor and operating-system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
