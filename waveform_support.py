@@ -9,6 +9,9 @@ import sys
 import tempfile
 import traceback
 
+APP_VERSION = '2.1.0'
+EXE_NAME = f'示波器黄色替换_v{APP_VERSION}.exe'
+
 
 def application_dir() -> Path:
     if getattr(sys, "frozen", False):

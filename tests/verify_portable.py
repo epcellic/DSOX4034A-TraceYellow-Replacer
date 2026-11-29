@@ -12,6 +12,7 @@ import recolor_waveforms as engine
 from PIL import Image
 import numpy as np
 from fixtures import sample_image
+from waveform_support import EXE_NAME, APP_VERSION
 
 CHECKS = ROOT / '.packaging' / 'qa'
 INPUTS = CHECKS / '移动程序测试'
@@ -48,7 +49,7 @@ out = INPUTS / engine.DEFAULT_OUTPUT_NAME
 files = engine.collect_images(INPUTS, out)
 hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
 
-exe = ROOT / '示波器黄色替换.exe'
+exe = ROOT / EXE_NAME
 if '--exe' in sys.argv:
     moved_exe = INPUTS / exe.name
     shutil.copyfile(exe, moved_exe)
@@ -65,6 +66,7 @@ if '--exe' in sys.argv:
     assert result.returncode == 0, result.returncode
     diagnostics = json.loads(diagnostics_path.read_text(encoding='utf-8'))
     assert diagnostics['frozen'] and diagnostics['ok']
+    assert diagnostics['version'] == APP_VERSION
     assert Path(diagnostics['application_dir']) == INPUTS
     assert all('_MEI' in path for path in diagnostics['module_paths'].values()), diagnostics
     result = subprocess.run([str(moved_exe), '--headless'], cwd=working_dir, env=environment, timeout=180)

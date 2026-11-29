@@ -4,6 +4,9 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $buildRoot = Join-Path $PSScriptRoot '.packaging'
+$appBaseNameEncoded = & $Python -c 'import json; from waveform_support import EXE_NAME; print(json.dumps(EXE_NAME[:-4]))'
+if ($LASTEXITCODE -ne 0) { throw 'Cannot read application version.' }
+$appBaseName = ConvertFrom-Json -InputObject $appBaseNameEncoded
 $iconScript = @'
 from pathlib import Path
 from PIL import Image, ImageDraw
@@ -22,7 +25,7 @@ image.save(folder / 'app.ico', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(1
 if ($LASTEXITCODE -ne 0) { throw 'Icon build failed.' }
 $buildArgs = @(
     '-m', 'PyInstaller', '--noconfirm', '--onefile', '--windowed',
-    '--name', '示波器黄色替换',
+    '--name', $appBaseName,
     '--icon', (Join-Path $buildRoot 'app.ico'),
     '--distpath', (Join-Path $buildRoot 'dist'),
     '--workpath', (Join-Path $buildRoot 'build'),
@@ -59,7 +62,7 @@ try {
     $env:PYTHONPATH = $previousPythonPath
     $env:PATH = $previousExecutablePath
 }
-Copy-Item -LiteralPath (Join-Path $buildRoot 'dist\示波器黄色替换.exe') -Destination (Join-Path $PSScriptRoot '示波器黄色替换.exe') -Force
+Copy-Item -LiteralPath (Join-Path (Join-Path $buildRoot 'dist') ($appBaseName + '.exe')) -Destination (Join-Path $PSScriptRoot ($appBaseName + '.exe')) -Force
 & $Python (Join-Path $PSScriptRoot 'package_release.py')
 if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP build failed.' }
-Write-Output (Join-Path $PSScriptRoot '示波器黄色替换.exe')
+Write-Output (Join-Path $PSScriptRoot ($appBaseName + '.exe'))

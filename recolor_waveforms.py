@@ -206,6 +206,24 @@ def save_png(image: Image.Image, destination: Path, metadata: dict) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def process_image(image, target=(168, 162, 9), hue_tolerance=HUE_TOLERANCE,
+                  *, auto_crop=False, recolor=True, crop_padding=0):
+    """One shared pipeline for preview, command line and all exported frames."""
+    crop_info = None
+    if auto_crop:
+        from plot_crop import crop_plot
+        working, crop_info = crop_plot(image, crop_padding)
+    else:
+        working = image
+    if recolor:
+        result, stats = replace_yellow(working, target, hue_tolerance)
+    else:
+        has_alpha = 'A' in working.getbands() or 'transparency' in working.info
+        result = working.convert('RGBA' if has_alpha else 'RGB')
+        stats = dict.fromkeys(('selected_pixels', 'changed_pixels', 'solid_pixels', 'exact_target_pixels'), 0)
+    return result, stats, crop_info
+
+
 def run_batch(
     source: Path,
     output_dir: Path | None = None,
@@ -213,7 +231,15 @@ def run_batch(
     hue_tolerance: float = HUE_TOLERANCE,
     progress=None,
     should_cancel=None,
+    *,
+    auto_crop=False,
+    recolor=True,
+    crop_padding=0,
 ) -> dict:
+    if not recolor and not auto_crop:
+        raise ValueError('请选择换色或自动裁剪')
+    if isinstance(crop_padding, bool) or not isinstance(crop_padding, int) or not 0 <= crop_padding <= 64:
+        raise ValueError('裁剪留边必须是 0–64 像素的整数')
     source = source.expanduser().resolve()
     base = source if source.is_dir() else source.parent
     output_dir = (output_dir or base / DEFAULT_OUTPUT_NAME).expanduser().resolve()
@@ -236,7 +262,10 @@ def run_batch(
             break
         outputs = []
         totals = {key: 0 for key in ("selected_pixels", "changed_pixels", "solid_pixels", "exact_target_pixels")}
-        record = {"input": str(path), "outputs": outputs}
+        record = {"input": str(path), "outputs": outputs, "recolor_enabled": recolor}
+        crop_frames = []
+        if auto_crop:
+            record['crop_frames'] = crop_frames
         try:
             with Image.open(path) as original:
                 frames = getattr(original, "n_frames", 1)
@@ -247,13 +276,16 @@ def run_batch(
                         break
                     original.seek(frame)
                     image = ImageOps.exif_transpose(original)
-                    result, stats = replace_yellow(image, target, hue_tolerance)
+                    result, stats, crop_info = process_image(image, target, hue_tolerance,
+                        auto_crop=auto_crop, recolor=recolor, crop_padding=crop_padding)
                     metadata = {key: image.info[key] for key in ("icc_profile", "dpi") if key in image.info}
                     destination = output_path(path, source, output_dir, frame, frames)
                     if destination.resolve() in inputs:
                         raise ValueError("输出路径与原图冲突，已停止写入。")
                     save_png(result, destination, metadata)
                     outputs.append(str(destination))
+                    if crop_info is not None:
+                        crop_frames.append({'frame': frame + 1, **crop_info})
                     for key in totals:
                         totals[key] += stats[key]
                 record.update({"frames": frames, **totals})
@@ -270,6 +302,12 @@ def run_batch(
     report = {
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "target_color": "#" + "".join(f"{channel:02X}" for channel in target),
+        "operation": 'recolor-crop' if auto_crop and recolor else 'crop' if auto_crop else 'recolor',
+        "auto_crop": auto_crop,
+        "recolor_enabled": recolor,
+        "crop_padding": crop_padding,
+        "cropped_frames": sum(frame['applied'] for record in records for frame in record.get('crop_frames', [])),
+        "crop_not_detected_frames": sum(not frame['detected'] for record in records for frame in record.get('crop_frames', [])),
         "hue_tolerance_degrees": hue_tolerance,
         "seed_hue_tolerance_degrees": min(SEED_HUE_TOLERANCE, hue_tolerance),
         "seed_chroma": SEED_CHROMA,
@@ -280,7 +318,7 @@ def run_batch(
         "total_images": len(files),
         "processed": len(completed),
         "images_with_yellow": sum(record["selected_pixels"] > 0 for record in completed),
-        "no_yellow": sum(record["selected_pixels"] == 0 for record in completed),
+        "no_yellow": sum(record["selected_pixels"] == 0 for record in completed) if recolor else 0,
         "output_files": sum(len(record["outputs"]) for record in records),
         "errors": sum("error" in record for record in records),
         "cancelled": cancelled,
@@ -302,9 +340,13 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, help="Directory for the PNG copies")
     parser.add_argument("--color", type=parse_color, default=parse_color(DEFAULT_COLOR))
     parser.add_argument("--hue-tolerance", type=float, default=HUE_TOLERANCE)
+    parser.add_argument('--mode', choices=('recolor', 'recolor-crop', 'crop'), default='recolor')
+    parser.add_argument('--crop-padding', type=int, default=0, help='Extra pixels around the detected plot (0-64)')
     args = parser.parse_args()
     if not 0 <= args.hue_tolerance <= 30:
         parser.error("--hue-tolerance must be between 0 and 30 degrees")
+    if not 0 <= args.crop_padding <= 64:
+        parser.error('--crop-padding must be between 0 and 64 pixels')
     prepare_codecs()
 
     def progress(index, total, path, record):
@@ -312,7 +354,8 @@ def main() -> int:
             detail = record.get("error") or f"{record.get('changed_pixels', 0)} pixels"
             print(f"[{index}/{total}] {path.name}: {detail}")
 
-    report = run_batch(args.source, args.output_dir, args.color, args.hue_tolerance, progress)
+    report = run_batch(args.source, args.output_dir, args.color, args.hue_tolerance, progress,
+        auto_crop=args.mode != 'recolor', recolor=args.mode != 'crop', crop_padding=args.crop_padding)
     print(f"Done: {report['processed']}/{report['total_images']} images; target {report['target_color']}; originals preserved.")
     return 1 if report["errors"] else 0
 

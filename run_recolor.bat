@@ -2,6 +2,10 @@
 setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
+if exist "%~dp0示波器黄色替换_v2.1.0.exe" (
+    start "" "%~dp0示波器黄色替换_v2.1.0.exe" %*
+    exit /b 0
+)
 if exist "%~dp0示波器黄色替换.exe" (
     start "" "%~dp0示波器黄色替换.exe" %*
     exit /b 0

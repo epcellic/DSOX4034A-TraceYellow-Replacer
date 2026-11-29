@@ -8,11 +8,13 @@ import re
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPointF, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QImage, QIntValidator, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QButtonGroup, QDialog, QFileDialog, QFrame,
+    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-    QTableView, QVBoxLayout, QWidget,
+    QSpinBox, QTableView, QVBoxLayout, QWidget,
 )
+
+from waveform_support import APP_VERSION
 
 
 STYLE = """
@@ -43,6 +45,11 @@ QLineEdit:focus, QSpinBox:focus { background: white; border-color: #4380f2; }
 QLineEdit[invalid='true'] { border-color: #d86c7c; }
 QLineEdit:disabled { color: #8996aa; background: #f4f6fa; }
 QSpinBox QLineEdit { border: none; background: transparent; padding: 0px; }
+QComboBox { background: #f9fbfe; border: 1px solid #dfe6f0; border-radius: 8px; padding: 9px 30px 9px 10px; min-height: 20px; }
+QComboBox:focus { border-color: #4380f2; }
+QComboBox::drop-down { width: 24px; border: none; }
+QComboBox QAbstractItemView { background: white; selection-background-color: #e7efff; selection-color: #215bd4; }
+QCheckBox { spacing: 8px; }
 QScrollArea { background: transparent; border: none; }
 QScrollBar:vertical { background: transparent; width: 10px; margin: 3px; }
 QScrollBar::handle:vertical { background: #cbd4e1; border-radius: 3px; min-height: 28px; }
@@ -340,11 +347,13 @@ class ImagePreview(QWidget):
     def __init__(self):
         super().__init__()
         self.image = QImage()
+        self.crop_box = None
         self.setMinimumHeight(260)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
-    def set_image(self, image):
+    def set_image(self, image, crop_box=None):
         self.image = image
+        self.crop_box = crop_box
         self.update()
 
     def paintEvent(self, event):
@@ -363,12 +372,25 @@ class ImagePreview(QWidget):
         area = QRectF((self.width() - size.width()) / 2, (self.height() - size.height()) / 2, size.width(), size.height())
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         p.drawImage(area, self.image)
+        if self.crop_box is not None:
+            left, top, right, bottom = self.crop_box
+            selected = QRectF(area.x() + left * area.width(), area.y() + top * area.height(),
+                              (right - left) * area.width(), (bottom - top) * area.height())
+            outside = QPainterPath()
+            outside.addRect(area)
+            inside = QPainterPath()
+            inside.addRect(selected)
+            p.fillPath(outside.subtracted(inside), QColor(18, 31, 49, 105))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor('#22bb91'), 2))
+            p.drawRect(selected)
 
 
 class FileModel(QAbstractTableModel):
     def __init__(self):
         super().__init__()
         self.files, self.relative, self.states, self.errors, self.lookup = [], [], {}, {}, {}
+        self.warnings = {}
 
     def set_files(self, files, source):
         self.beginResetModel()
@@ -377,6 +399,7 @@ class FileModel(QAbstractTableModel):
         self.relative = [str(path.relative_to(base)) for path in files]
         self.lookup = {str(path): index for index, path in enumerate(files)}
         self.states, self.errors = {}, {}
+        self.warnings = {}
         self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()):
@@ -396,20 +419,32 @@ class FileModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.DisplayRole:
             return (self.relative[row], self.files[row].suffix.lstrip(".").upper(), self.states.get(row, "待处理"))[column]
         if role == Qt.ItemDataRole.ToolTipRole:
-            return self.errors.get(row) or str(self.files[row])
+            return self.errors.get(row) or self.warnings.get(row) or str(self.files[row])
         if role == Qt.ItemDataRole.ForegroundRole and column == 2:
-            return QColor("#ba3e56" if row in self.errors else "#218264" if row in self.states else "#7a899e")
+            return QColor('#ba3e56' if row in self.errors else '#ad7426' if row in self.warnings else '#218264' if row in self.states else '#7a899e')
 
     def update_record(self, path, record):
         row = self.lookup.get(str(path))
         if row is None:
             return
+        self.errors.pop(row, None)
+        self.warnings.pop(row, None)
         if "error" in record:
             self.states[row], self.errors[row] = "失败", record["error"]
         elif record.get("cancelled"):
             self.states[row] = "已停止"
         else:
-            self.states[row] = "已替换" if record.get("selected_pixels") else "未检出黄色"
+            crops = record.get('crop_frames', [])
+            if any(not frame['detected'] for frame in crops):
+                self.states[row] = '已导出 · 保留整图'
+                self.warnings[row] = '\n'.join(f"第 {frame['frame']} 帧：{frame['reason']}"
+                                                for frame in crops if not frame['detected'])
+            elif any(frame['applied'] for frame in crops):
+                self.states[row] = '已换色并裁剪' if record.get('recolor_enabled') else '已裁剪'
+            elif crops:
+                self.states[row] = '已是完整波形框'
+            else:
+                self.states[row] = "已替换" if record.get("selected_pixels") else "未检出黄色"
         self.dataChanged.emit(self.index(row, 0), self.index(row, 2))
 
 
@@ -430,12 +465,13 @@ class ScanThread(QThread):
 
 
 class PreviewThread(QThread):
-    result = Signal(int, object, object, str)
+    result = Signal(int, object, object, str, object)
     failure = Signal(int, str)
 
-    def __init__(self, engine, token, path, target):
+    def __init__(self, engine, token, path, target, *, auto_crop=False, recolor=True, crop_padding=0):
         super().__init__()
         self.engine, self.token, self.path, self.target = engine, token, path, target
+        self.options = dict(auto_crop=auto_crop, recolor=recolor, crop_padding=crop_padding)
 
     @staticmethod
     def qt_image(image):
@@ -447,9 +483,23 @@ class PreviewThread(QThread):
         try:
             with self.engine.Image.open(self.path) as opened:
                 original = self.engine.ImageOps.exif_transpose(opened)
-                converted, stats = self.engine.replace_yellow(original, self.target)
-                note = "多帧图片：预览首帧，导出时处理所有帧。" if getattr(opened, "n_frames", 1) > 1 else f"{opened.width} × {opened.height} · " + ("已识别黄色波形及标注" if stats["selected_pixels"] else "这张图片未检出黄色")
-                self.result.emit(self.token, self.qt_image(original), self.qt_image(converted), note)
+                converted, stats, crop = self.engine.process_image(original, self.target, **self.options)
+                note = f'{original.width} × {original.height}'
+                if crop is not None:
+                    if crop['detected']:
+                        note += f" → {converted.width} × {converted.height} · 已识别波形框"
+                    else:
+                        note += ' · 未识别到波形框，保留整图'
+                if self.options['recolor']:
+                    note += ' · ' + ('已识别黄色波形及标注' if stats['selected_pixels'] else '未检出黄色')
+                if getattr(opened, 'n_frames', 1) > 1:
+                    note += ' · 预览首帧，导出处理全部帧'
+                normalized_box = None
+                if crop and crop['box']:
+                    x0, y0, x1, y1 = crop['box']
+                    normalized_box = (x0 / original.width, y0 / original.height,
+                                      x1 / original.width, y1 / original.height)
+                self.result.emit(self.token, self.qt_image(original), self.qt_image(converted), note, normalized_box)
         except Exception as exc:
             self.failure.emit(self.token, str(exc))
 
@@ -459,22 +509,24 @@ class BatchThread(QThread):
     result = Signal(object)
     failure = Signal(str)
 
-    def __init__(self, engine, source, output, target):
+    def __init__(self, engine, source, output, target, **options):
         super().__init__()
         self.engine, self.source, self.output, self.target = engine, source, output, target
+        self.options = options
 
     def run(self):
         try:
             self.result.emit(self.engine.run_batch(
                 self.source, self.output, self.target,
                 progress=self.progress.emit, should_cancel=self.isInterruptionRequested,
+                **self.options,
             ))
         except Exception as exc:
             self.failure.emit(str(exc))
 
 
 class Workspace(QMainWindow):
-    def __init__(self, engine, source: Path, output: Path | None = None, color="#A8A209"):
+    def __init__(self, engine, source: Path, output: Path | None = None, color="#A8A209", *, operation='recolor', crop_padding=0):
         super().__init__()
         self.engine = engine
         self.target = QColor(color)
@@ -482,7 +534,8 @@ class Workspace(QMainWindow):
         self._scanning, self._running, self._closing = False, False, False
         self._output_manual = output is not None
         self._report, self._preview_path, self._images = None, None, (QImage(), QImage())
-        self.setWindowTitle("示波器黄色替换 · 波形颜色工作台")
+        self._crop_box = None
+        self.setWindowTitle(f"示波器黄色替换 {APP_VERSION} · 波形颜色工作台")
         self.setWindowIcon(wave_icon())
         screen = QApplication.primaryScreen().availableGeometry()
         self.setMinimumSize(min(760, max(320, screen.width() - 32)), min(520, max(320, screen.height() - 32)))
@@ -508,7 +561,7 @@ class Workspace(QMainWindow):
         titles = QVBoxLayout()
         titles.setSpacing(3)
         titles.addWidget(label("示波器黄色替换", "Title"))
-        titles.addWidget(label("选择图片、预览颜色，再一次完成批量导出。", "Subtitle"))
+        titles.addWidget(label("黄色替换 · 自动识别波形框 · 批量裁剪导出", "Subtitle"))
         header.addLayout(titles)
         header.addStretch()
         header.addWidget(label("仪器截图专用", "Badge"))
@@ -548,7 +601,29 @@ class Workspace(QMainWindow):
         box.addLayout(row)
         box.addWidget(label("输出无损 PNG，保留子文件夹结构和原图。", "Muted", True))
         settings.addWidget(output_card)
-        color_card, box = card("目标颜色", "03")
+        process_card, box = card('处理方式', '03')
+        self.operation = QComboBox()
+        self.operation.setAccessibleName('处理方式')
+        self.operation.addItem('仅替换黄色 · 保持完整截图', 'recolor')
+        self.operation.addItem('替换黄色并自动裁剪波形框', 'recolor-crop')
+        self.operation.addItem('仅自动裁剪波形框 · 保持原色', 'crop')
+        self.operation.setCurrentIndex(max(0, self.operation.findData(operation)))
+        box.addWidget(self.operation)
+        padding_row = QHBoxLayout()
+        padding_row.addWidget(label('裁剪留边', 'Field'))
+        self.crop_padding = QSpinBox()
+        self.crop_padding.setAccessibleName('裁剪留边')
+        self.crop_padding.setRange(0, 64)
+        self.crop_padding.setSuffix(' px')
+        self.crop_padding.setValue(crop_padding)
+        self.crop_padding.setMaximumWidth(115)
+        self.crop_padding.setToolTip('按原图像素，在识别出的绘图区四周增加留边。0 表示保留网格框及框内刻度。')
+        padding_row.addWidget(self.crop_padding)
+        padding_row.addStretch()
+        box.addLayout(padding_row)
+        box.addWidget(label('自动排除顶部状态栏和右侧菜单；未识别时保留整图，并记录提示。', 'Muted', True))
+        settings.addWidget(process_card)
+        self.color_card, box = card("目标颜色", "04")
         row = QHBoxLayout()
         self.swatch = QPushButton()
         self.swatch.setAccessibleName("打开目标颜色选色窗口")
@@ -570,11 +645,11 @@ class Workspace(QMainWindow):
         self.color_error.hide()
         box.addWidget(self.color_error)
         box.addWidget(label("识别原色固定为示波器黄色，同时替换波形和同色标注。", "Muted", True))
-        settings.addWidget(color_card)
+        settings.addWidget(self.color_card)
         self.preview_card, box = card("效果预览")
         tabs = QHBoxLayout()
         group = QButtonGroup(self)
-        self.original_tab, self.converted_tab = QPushButton("原图"), QPushButton("替换后")
+        self.original_tab, self.converted_tab = QPushButton("原图 / 裁剪范围"), QPushButton("处理后")
         for index, button in enumerate((self.original_tab, self.converted_tab)):
             button.setObjectName("Tab")
             button.setCheckable(True)
@@ -590,8 +665,10 @@ class Workspace(QMainWindow):
         self.preview_info = label("选中下方扫描列表中的图片，即可切换预览。", "Muted", True)
         box.addWidget(self.preview_name)
         box.addWidget(self.preview_info)
-        preview_note = label("保留细线边缘与通道按钮的明暗层次。", "Muted", True)
-        box.addWidget(preview_note)
+        self.show_crop_box = QCheckBox('原图显示识别范围')
+        self.show_crop_box.setChecked(True)
+        self.show_crop_box.setToolTip('绿色框为导出范围，暗色区域将裁掉。处理后预览不包含这些辅助线。')
+        box.addWidget(self.show_crop_box)
         self.grid.addWidget(self.settings, 0, 0)
         self.grid.addWidget(self.preview_card, 0, 1)
         self._narrow = None
@@ -615,7 +692,7 @@ class Workspace(QMainWindow):
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(1, 90)
-        self.table.setColumnWidth(2, 130)
+        self.table.setColumnWidth(2, 180)
         self.table.setMinimumHeight(188)
         self.table.setMaximumHeight(260)
         box.addWidget(self.table)
@@ -667,8 +744,12 @@ class Workspace(QMainWindow):
         self.cancel_button.clicked.connect(self.stop_batch)
         self.open_button.clicked.connect(self.open_output)
         self.table.selectionModel().currentRowChanged.connect(self._selection_changed)
+        self.operation.currentIndexChanged.connect(self._processing_changed)
+        self.crop_padding.valueChanged.connect(self._processing_changed)
+        self.show_crop_box.toggled.connect(lambda: self._show_preview(0 if self.original_tab.isChecked() else 1))
         self._update_swatch()
         self._input_changed()
+        self._processing_changed()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -680,8 +761,8 @@ class Workspace(QMainWindow):
             self.grid.removeWidget(self.preview_card)
             self.grid.addWidget(self.settings, 0, 0)
             self.grid.addWidget(self.preview_card, 1 if narrow else 0, 0 if narrow else 1)
-            self.grid.setColumnStretch(0, 3)
-            self.grid.setColumnStretch(1, 0 if narrow else 2)
+            self.grid.setColumnStretch(0, 2)
+            self.grid.setColumnStretch(1, 0 if narrow else 3)
             self._narrow = narrow
 
     def _track(self, worker):
@@ -712,6 +793,7 @@ class Workspace(QMainWindow):
         self._scanning = True
         self._preview_path = None
         self._images = (QImage(), QImage())
+        self._crop_box = None
         self.preview.set_image(QImage())
         self.preview_name.setText("尚未选择图片")
         self.preview_info.setText("选中扫描列表中的图片，即可切换预览。")
@@ -825,23 +907,42 @@ class Workspace(QMainWindow):
 
     def _selection_changed(self, current, previous):
         if current.isValid():
+            self._preview_token += 1
+            self._crop_box = None
             self._preview_path = self.model.files[current.row()]
             self._preview_timer.start(100)
+
+    def processing_options(self):
+        mode = self.operation.currentData()
+        return dict(auto_crop=mode != 'recolor', recolor=mode != 'crop', crop_padding=self.crop_padding.value())
+
+    def _processing_changed(self):
+        options = self.processing_options()
+        self.crop_padding.setEnabled(options['auto_crop'] and not self._running)
+        self.color_card.setEnabled(options['recolor'] and not self._running)
+        self.show_crop_box.setVisible(options['auto_crop'])
+        self._preview_token += 1
+        self._crop_box = None
+        self._show_preview(0 if self.original_tab.isChecked() else 1)
+        self._preview_timer.start(120)
+        self._update_actions()
 
     def request_preview(self):
         if self._preview_path is None or self._closing:
             return
         self._preview_token += 1
-        worker = PreviewThread(self.engine, self._preview_token, self._preview_path, (self.target.red(), self.target.green(), self.target.blue()))
+        worker = PreviewThread(self.engine, self._preview_token, self._preview_path,
+                               (self.target.red(), self.target.green(), self.target.blue()), **self.processing_options())
         self.preview_name.setText(self._preview_path.name)
         self.preview_info.setText("正在生成预览…")
         worker.result.connect(self._preview_ready)
         worker.failure.connect(self._preview_failed)
         self._track(worker)
 
-    def _preview_ready(self, token, original, converted, note):
+    def _preview_ready(self, token, original, converted, note, crop_box):
         if token == self._preview_token:
             self._images = (original, converted)
+            self._crop_box = crop_box
             self.preview_info.setText(note)
             self._show_preview(0 if self.original_tab.isChecked() else 1)
 
@@ -849,19 +950,25 @@ class Workspace(QMainWindow):
         if token == self._preview_token:
             self.preview_info.setText("无法预览：" + error)
             self._images = (QImage(), QImage())
+            self._crop_box = None
             self.preview.set_image(QImage())
 
     def _show_preview(self, index):
-        self.preview.set_image(self._images[index])
+        self.preview.set_image(self._images[index], self._crop_box if index == 0 and self.show_crop_box.isChecked() else None)
 
     def _update_actions(self):
-        valid = bool(re.fullmatch(r"#?[0-9a-fA-F]{6}", self.hex_edit.text().strip()))
+        valid = self.operation.currentData() == 'crop' or bool(re.fullmatch(r"#?[0-9a-fA-F]{6}", self.hex_edit.text().strip()))
         self.start_button.setEnabled(not self._running and not self._scanning and self.model.rowCount() > 0 and valid)
+        names = {'recolor': '开始替换', 'recolor-crop': '开始换色并裁剪', 'crop': '开始裁剪'}
+        self.start_button.setText('正在处理…' if self._running else names[self.operation.currentData()])
 
     def _set_running(self, running):
         self._running = running
-        for item in (self.input_edit, self.output_edit, self.folder_button, self.file_button, self.output_button, self.drop_zone, self.hex_edit, self.swatch, self.color_button):
+        for item in (self.input_edit, self.output_edit, self.folder_button, self.file_button, self.output_button,
+                     self.drop_zone, self.hex_edit, self.swatch, self.color_button, self.operation):
             item.setEnabled(not running)
+        self.crop_padding.setEnabled(not running and self.processing_options()['auto_crop'])
+        self.color_card.setEnabled(not running and self.processing_options()['recolor'])
         self.cancel_button.setVisible(running)
         self.cancel_button.setEnabled(running)
         self.start_button.setText("正在替换…" if running else "开始替换")
@@ -873,7 +980,8 @@ class Workspace(QMainWindow):
         self._set_running(True)
         self.open_button.setEnabled(False)
         self.status.setText("正在准备导出…")
-        self.batch = BatchThread(self.engine, self._source(), self._output(), (self.target.red(), self.target.green(), self.target.blue()))
+        self.batch = BatchThread(self.engine, self._source(), self._output(),
+                                  (self.target.red(), self.target.green(), self.target.blue()), **self.processing_options())
         self.batch.progress.connect(self._batch_progress)
         self.batch.result.connect(self._batch_ready)
         self.batch.failure.connect(self._batch_failed)
@@ -897,7 +1005,14 @@ class Workspace(QMainWindow):
         self._set_running(False)
         self.open_button.setEnabled(True)
         prefix = "已停止" if report["cancelled"] else "处理完成"
-        self.status.setText(f"{prefix} · 成功 {report['processed']} 张 · 失败 {report['errors']} 张 · 替换 {report['images_with_yellow']} 张")
+        detail = f"{prefix} · 成功 {report['processed']} 张 · 失败 {report['errors']} 张"
+        if report['recolor_enabled']:
+            detail += f" · 换色 {report['images_with_yellow']} 张"
+        if report['auto_crop']:
+            detail += f" · 裁剪 {report['cropped_frames']} 帧"
+            if report['crop_not_detected_frames']:
+                detail += f" · {report['crop_not_detected_frames']} 帧未识别，保留整图"
+        self.status.setText(detail)
         if report["errors"] and not self._closing:
             message = QMessageBox(self)
             message.setIcon(QMessageBox.Icon.Warning)
@@ -933,15 +1048,15 @@ class Workspace(QMainWindow):
             event.accept()
 
 
-def run_window(engine, source, output, color="#A8A209"):
+def run_window(engine, source, output, color="#A8A209", *, operation='recolor', crop_padding=0):
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication.instance() or QApplication([])
     app.setStyle("Fusion")
     app.setApplicationName("示波器黄色替换")
-    app.setApplicationVersion("2.0.0")
+    app.setApplicationVersion(APP_VERSION)
     configure_application(app)
     app.setWindowIcon(wave_icon())
-    window = Workspace(engine, source, output, color)
+    window = Workspace(engine, source, output, color, operation=operation, crop_padding=crop_padding)
     window.show()
     return app.exec()
 
