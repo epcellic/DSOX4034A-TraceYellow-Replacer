@@ -9,7 +9,7 @@ import sys
 import tempfile
 import traceback
 
-APP_VERSION = '2.1.0'
+APP_VERSION = '2.1.1'
 EXE_NAME = f'示波器黄色替换_v{APP_VERSION}.exe'
 
 

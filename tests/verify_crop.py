@@ -45,9 +45,19 @@ with Image.open(buffer) as jpeg:
 canvas = Image.new('RGB', (1360, 1040), 'white')
 canvas.paste(original, (80, 70))
 check(canvas, tuple(value + (80 if index % 2 == 0 else 70) for index, value in enumerate(expected)))
+# Closing the bright mask must preserve the frame between white controls and the plot.
+white_controls = Image.new('RGB', original.size, 'white')
+white_controls.paste(original.crop(expected), expected[:2])
+check(white_controls, expected, tolerance=0)
+white_controls.paste('#dadada', (expected[2] + 3, expected[1] - 30, white_controls.width, white_controls.height))
+check(white_controls, expected, tolerance=0)
 crop, _ = crop_plot(original)
 recropped, info = crop_plot(crop)
 assert info['detected'] and not info['applied'] and recropped.size == crop.size
+dark_grid = crop.copy()
+division = dark_grid.width // 5
+dark_grid.paste('#606060', (division, 0, division + 1, dark_grid.height))
+check(dark_grid, (0, 0, *dark_grid.size), tolerance=0)
 for image in (Image.new('RGB', (1200, 900), 'white'), Image.new('RGB', (1200, 900), '#161616'),
               Image.new('RGBA', (1200, 900), (255, 255, 255, 0)), Image.new('RGB', (60, 40), 'white')):
     output, info = crop_plot(image)
@@ -98,7 +108,8 @@ if args.example:
         result.save(qa / '用户示例_自动裁剪.png')
         print(json.dumps({'example': info}), flush=True)
 summary = {'passed': True, 'scaled_screenshots_and_jpeg': True, 'outside_white_canvas_ignored': True,
-           'idempotent_on_cropped_plot': True, 'ambiguous_and_unknown_keep_original': True,
+           'thin_frame_with_white_surroundings': True, 'idempotent_on_cropped_plot': True,
+           'ambiguous_and_unknown_keep_original': True,
            'alpha_preserved': True, 'crop_only_exact_pixels': True, 'recolor_and_crop': True,
            'recursive_and_multiframe': True, 'original_files_unchanged': True}
 (qa / 'crop_verification.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
